@@ -73,11 +73,9 @@ final class SftpServer implements Closeable {
         KeyPair key = hostKey(context);
         // Do not route EC AlgorithmParameters through Android's limited BC provider.
         SecurityUtils.setDefaultProviderChoice(SecurityProviderChoice.EMPTY);
-        SecureRandom random = new SecureRandom();
-        String alphabet = "abcdefghijkmnpqrstuvwxyz23456789";
-        StringBuilder code = new StringBuilder();
-        for (int i = 0; i < 12; i++) code.append(alphabet.charAt(random.nextInt(alphabet.length())));
-        password = code.toString();
+        TemporaryPassword pin =
+            new TemporaryPassword(new SecureRandom(), android.os.SystemClock::elapsedRealtime);
+        password = pin.digits;
         SshServer s = SshServer.setUpDefaultServer();
         s.setRandomFactory(JceRandomFactory.INSTANCE);
         s.setForwardingFilter(RejectAllForwardingFilter.INSTANCE);
@@ -95,10 +93,7 @@ final class SftpServer implements Closeable {
         s.setPublickeyAuthenticator(
             (user, pub,
                 session) -> "phone".equals(user) && "ssh-ed25519".equals(KeyUtils.getKeyType(pub)));
-        s.setPasswordAuthenticator((user, pass, session)
-                                       -> "phone".equals(user)
-                && MessageDigest.isEqual(password.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                    pass.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        s.setPasswordAuthenticator((user, pass, session) -> "phone".equals(user) && pin.verify(pass));
 
         s.setFileSystemFactory(new SafProvider(tree));
         s.setSubsystemFactories(Collections.singletonList(sftpSubsystem()));

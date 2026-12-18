@@ -223,9 +223,18 @@ public class Main extends Activity {
             label(box, url, 18, ink, 16).setTextIsSelectable(true);
             label(box, "已配对的电脑可直接连接。首次使用密钥连接时，请在手机上确认。", 15, muted, 10);
             button(box, "查看临时密码", green, secondary, v -> {
+                String code = Share.password;
+                if (code.isEmpty())
+                    return;
+                android.text.SpannableString message = new android.text.SpannableString(
+                    code + "\n\n用户名  phone\n连续输错 5 次，密码登录暂停 60 秒。");
+                message.setSpan(new android.text.style.RelativeSizeSpan(1.8f), 0, code.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                message.setSpan(new android.text.style.TypefaceSpan("monospace"), 0, code.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(this)
                                                   .setTitle("临时密码 · 本次共享有效")
-                                                  .setMessage(Share.password + "\n\n用户名  phone")
+                                                  .setMessage(message)
                                                   .setPositiveButton("关闭", null)
                                                   .create();
                 dlg.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
