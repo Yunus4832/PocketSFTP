@@ -1,0 +1,14 @@
+/build/
+*.apk
+*.aab
+*.idsig
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+/local.properties
+/.idea/
+*.iml
+__pycache__/
+*.pyc

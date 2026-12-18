@@ -1,0 +1,33 @@
+# 开发指南
+
+## 构建
+
+Linux 下使用 Bash、JDK 21、Android SDK Platform 36、Build Tools 36.1.0、curl、sha256sum、zip 和 unzip。默认 SDK 目录为 `~/Android/Sdk`，可用 `ANDROID_HOME` 和 `BUILD_TOOLS` 指定路径和版本。
+
+```sh
+./build.sh
+adb -s DEVICE_SERIAL install -r build/PocketSFTP.apk
+```
+
+脚本直接调用 Android SDK 工具，无需 Gradle、Kotlin、Go 或 NDK。首次构建从 Maven Central 获取 [固定版本的 Java 依赖](../third_party/deps.sha256)，每次构建都检查 SHA-256。默认缓存目录为 `${XDG_CACHE_HOME:-$HOME/.cache}/pocketsftp/mina`，可通过 `MINA_CACHE` 修改。
+
+APK 使用本地调试签名。保留 `build/debug.jks` 才能继续覆盖安装同一签名的旧版。第三方许可文本打包在 `assets/notices/`。
+
+## 结构
+
+- [Main](../android/Main.java) 管理目录选择、权限和共享界面。[Share](../android/Share.java) 维护前台服务，只监听 Wi-Fi 的私有 IPv4 地址，地址变化后停止共享。
+- [SftpServer](../android/SftpServer.java) 用 Apache MINA SSHD 提供 SFTP，禁用转发。主机身份沿用旧版的 Ed25519 种子，Bouncy Castle 以独立实例处理 Ed25519。
+- [VerifiedKeys](../android/VerifiedKeys.java) 仅在签名验证通过后发出请求。[Pairing](../android/Pairing.java) 处理确认、超时和按目录保存的授权。
+- [SafProvider](../android/SafProvider.java) 将 Java NIO 路径映射到 [Tree](../android/Tree.java) 的文档树。元数据操作在树内同步，文件内容通过 FileChannel 直接传输。
+- 为兼容 Yazi 26.9.1，服务仅声明 `posix-rename@openssh.com` 扩展。MINA 的默认扩展集合在测试中会导致 Yazi 停在初始化阶段。
+
+## 存储兼容性
+
+应用通过 Android 存储访问框架（SAF）访问用户选择的目录。文件读写依赖可随机访问的文件描述符，尚未验证云盘等非本地文档提供方。
+
+- 同目录替换会先备份原文件，再将新文件改名。替换不具备原子性，意外中断后可检查目录里的隐藏文件 `.pocket-*.bak`。
+- 跨目录移动要求目标不存在且文件名不变，还取决于文档提供方的支持。
+- 支持设置文件长度和分块写入，不支持修改 Unix 权限、所有者和时间戳。部分客户端递归上传时可能出现 `setstat` 警告。
+- 不支持断点续传。文件可能已预分配到完整长度，传输中断后应重新传输并校验内容。
+
+参见[传输回归测试](../tests/README.md)。
