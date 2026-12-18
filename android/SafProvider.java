@@ -7,9 +7,15 @@ import java.nio.file.*;
 import java.nio.file.attribute.*;
 import java.nio.file.spi.FileSystemProvider;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import org.apache.sshd.common.file.FileSystemFactory;
 import org.apache.sshd.common.file.util.*;
 import org.apache.sshd.common.session.SessionContext;
+import org.apache.sshd.common.util.io.functors.IOFunction;
+import org.apache.sshd.sftp.client.SftpClient;
+import org.apache.sshd.sftp.client.fs.WithFileAttributeCache;
+import org.apache.sshd.sftp.common.SftpConstants;
+import org.apache.sshd.sftp.server.UnixDateFormat;
 
 // MINA uses java.nio.file.Files directly for metadata, so an accessor alone
 // cannot isolate its paths from the Android process's own filesystem.
@@ -36,9 +42,43 @@ final class SafProvider extends FileSystemProvider implements FileSystemFactory 
             throw new UnsupportedOperationException();
         }
     }
-    static final class Node extends BasePath<Node, Folder> {
+    static final class Node extends BasePath<Node, Folder> implements WithFileAttributeCache {
+        private SftpClient.Attributes listed;
+        private int cacheDepth;
+        private Attr current;
+
         Node(Folder fs, String root, List<String> names) {
             super(fs, root, names);
+        }
+
+        // MINA checks existence, type and permissions in separate calls.
+        // Reuse a regular file's metadata only within one SFTP operation.
+        @Override
+        public synchronized<T> T withAttributeCache(IOFunction<Path, T> operation) throws IOException {
+            cacheDepth++;
+            try {
+                return operation.apply(this);
+            } finally {
+                if (--cacheDepth == 0)
+                    current = null;
+            }
+        }
+
+        @Override
+        public SftpClient.Attributes getAttributes() {
+            return listed;
+        }
+        @Override
+        public void setAttributes(SftpClient.Attributes attrs) {
+            listed = attrs;
+        }
+
+        synchronized Attr metadata(Tree tree, String path) throws IOException {
+            if (cacheDepth == 0)
+                return tree.stat(path);
+            if (current == null)
+                current = tree.stat(path);
+            return current;
         }
         public Path toRealPath(LinkOption... opts) throws IOException {
             getFileSystem().provider().checkAccess(this);
@@ -109,9 +149,18 @@ final class SafProvider extends FileSystemProvider implements FileSystemFactory 
     }
     public DirectoryStream<Path> newDirectoryStream(Path p, DirectoryStream.Filter<? super Path> filter)
         throws IOException {
-        List<Path> files = new ArrayList<>();
-        for (String name : tree.list(path(p))) {
-            Path file = p.resolve(name);
+        Map<String, Attr> entries = tree.list(path(p));
+        List<Path> files = new ArrayList<>(entries.size());
+        Map<Long, String> dates = new HashMap<>();
+        for (Map.Entry<String, Attr> entry : entries.entrySet()) {
+            String name = entry.getKey();
+            Node file = ((Node) p).resolve(name);
+            Attr attr = entry.getValue();
+            // The SFTP v3 long name only shows minute precision. Reuse its
+            // formatted date for files written together, not across requests.
+            String date = dates.computeIfAbsent(
+                attr.time.to(TimeUnit.MINUTES), ignored -> UnixDateFormat.getUnixDate(attr.time));
+            file.setAttributes(attr.forListing(name, date));
             if (filter.accept(file))
                 files.add(file);
         }
@@ -131,6 +180,16 @@ final class SafProvider extends FileSystemProvider implements FileSystemFactory 
             size = bytes;
             time = FileTime.fromMillis(modified);
         }
+        SftpClient.Attributes forListing(String name, String date) {
+            SftpClient.Attributes result = new SftpClient.Attributes();
+            result.setType(dir ? SftpConstants.SSH_FILEXFER_TYPE_DIRECTORY
+                               : SftpConstants.SSH_FILEXFER_TYPE_REGULAR);
+            result.setLongName((dir ? "drwxr-xr-x" : "-rw-r--r--") + " 1 phone phone " + size + " "
+                + date + " " + name);
+            int mode = dir ? SftpConstants.S_IFDIR | 0755 : SftpConstants.S_IFREG | 0644;
+            return result.perms(mode).size(size).accessTime(time).modifyTime(time);
+        }
+
         public boolean isRegularFile() {
             return !dir;
         }
@@ -160,7 +219,8 @@ final class SafProvider extends FileSystemProvider implements FileSystemFactory 
         }
     }
     private Attr stat(Path p) throws IOException {
-        return tree.stat(path(p));
+        String value = path(p);
+        return ((Node) p).metadata(tree, value);
     }
     public <A extends BasicFileAttributes> A readAttributes(Path p, Class<A> type, LinkOption... opts)
         throws IOException {

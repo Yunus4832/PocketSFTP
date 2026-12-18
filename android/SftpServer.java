@@ -85,6 +85,8 @@ final class SftpServer implements Closeable {
         CoreModuleProperties.MAX_CONCURRENT_SESSIONS.set(s, 24);
         CoreModuleProperties.MAX_AUTH_REQUESTS.set(s, 6);
         CoreModuleProperties.AUTH_TIMEOUT.set(s, Duration.ofSeconds(60));
+        // Fit ordinary directory listings in one SFTP response over Wi-Fi.
+        SftpModuleProperties.MAX_READDIR_DATA_SIZE.set(s, 48 * 1024);
         SftpModuleProperties.MAX_OPEN_HANDLES_PER_SESSION.set(s, 64);
         s.setPort(8022);
         s.setKeyPairProvider(session -> Collections.singletonList(key));
@@ -99,6 +101,12 @@ final class SftpServer implements Closeable {
                     pass.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
 
         s.setFileSystemFactory(new SafProvider(tree));
+        s.setSubsystemFactories(Collections.singletonList(sftpSubsystem()));
+        fingerprint = KeyUtils.getFingerPrint(key.getPublic());
+        server = s;
+    }
+
+    private static SftpSubsystemFactory sftpSubsystem() {
         SftpSubsystemFactory factory = new SftpSubsystemFactory() {
             @Override
             public SftpSubsystem createSubsystem(ChannelSession channel) {
@@ -121,11 +129,9 @@ final class SftpServer implements Closeable {
                     return Files.newByteChannel(p, options, attrs);
                 }
         });
-        s.setSubsystemFactories(Collections.singletonList(factory));
-
-        fingerprint = KeyUtils.getFingerPrint(key.getPublic());
-        server = s;
+        return factory;
     }
+
     void start() throws IOException {
         server.start();
     }

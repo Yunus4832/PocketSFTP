@@ -4,8 +4,10 @@ import android.content.ContentResolver;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
+import android.util.LruCache;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -14,6 +16,9 @@ import java.nio.file.*;
 import java.util.*;
 
 final class Tree implements Closeable {
+    private static final long DIRECTORY_TTL_MS = 2_000;
+    private static final int MAX_CACHED_DIRECTORIES = 256;
+
     private final ContentResolver resolver;
     private final Uri tree;
     private final Set<FileChannel> handles = new HashSet<>();
@@ -23,6 +28,19 @@ final class Tree implements Closeable {
     private final boolean manage;
     // Track active uploads so parallel SFTP chunks can reopen a new file.
     private final Map<FileChannel, String> uploads = new HashMap<>();
+    // Short-lived directory references are only for STAT and READDIR.
+    // OPEN and all mutations still walk the granted tree independently.
+    private static final class DocumentInfo {
+        final Uri uri;
+        final SafProvider.Attr attr;
+        final long expires = SystemClock.elapsedRealtime() + DIRECTORY_TTL_MS;
+        DocumentInfo(Uri uri, SafProvider.Attr attr) {
+            this.uri = uri;
+            this.attr = attr;
+        }
+    }
+    private final LruCache<String, DocumentInfo> directories = new LruCache<>(MAX_CACHED_DIRECTORIES);
+    private static final String[] LOOKUP = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME};
     private static final String[] FIELDS = {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
         Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_LAST_MODIFIED};
 
@@ -36,30 +54,80 @@ final class Tree implements Closeable {
         return DocumentsContract.buildDocumentUriUsingTree(tree, id);
     }
 
-    synchronized SafProvider.Attr stat(String path) throws IOException {
-        try (Cursor c = query(resolve(path))) {
+    private static SafProvider.Attr attributes(Cursor row) {
+        return new SafProvider.Attr(
+            Document.MIME_TYPE_DIR.equals(row.getString(2)), row.getLong(3), row.getLong(4));
+    }
+
+    private DocumentInfo cachedDirectory(String path) {
+        DocumentInfo info = directories.get(path);
+        return info != null && SystemClock.elapsedRealtime() < info.expires ? info : null;
+    }
+
+    private DocumentInfo lookup(String path) throws IOException {
+        if (closed)
+            throw new ClosedFileSystemException();
+        if (!path.startsWith("/"))
+            throw new AccessDeniedException(path);
+        DocumentInfo hit = cachedDirectory(path);
+        if (hit != null)
+            return hit;
+        // Start at the nearest known parent. Only a directory listing
+        // needs every child's attributes; point lookups just need IDs.
+        int slash = path.lastIndexOf('/');
+        Uri dir = resolve("/");
+        while (slash > 0) {
+            DocumentInfo parent = cachedDirectory(path.substring(0, slash));
+            if (parent != null) {
+                dir = parent.uri;
+                break;
+            }
+            slash = path.lastIndexOf('/', slash - 1);
+        }
+        if (!path.equals("/")) {
+            for (String part : path.substring(slash + 1).split("/", -1)) {
+                dir = child(dir, part);
+                if (dir == null)
+                    throw new NoSuchFileException(path);
+            }
+        }
+        try (Cursor c = query(dir)) {
             if (!c.moveToFirst())
                 throw new NoSuchFileException(path);
-            return new SafProvider.Attr(
-                Document.MIME_TYPE_DIR.equals(c.getString(2)), c.getLong(3), c.getLong(4));
+            DocumentInfo result = new DocumentInfo(dir, attributes(c));
+            if (result.attr.dir)
+                directories.put(path, result);
+            return result;
         }
     }
 
-    synchronized List<String> list(String path) throws IOException {
-        List<String> names = new ArrayList<>();
-        try (Cursor c = query(children(resolve(path)))) {
+    synchronized SafProvider.Attr stat(String path) throws IOException {
+        return lookup(path).attr;
+    }
+
+    synchronized Map<String, SafProvider.Attr> list(String path) throws IOException {
+        Map<String, SafProvider.Attr> entries = new LinkedHashMap<>();
+        String prefix = path.equals("/") ? "/" : path + "/";
+        try (Cursor c = query(children(lookup(path).uri))) {
             while (c.moveToNext()) {
                 String name = c.getString(1);
-                if (name != null && !name.isEmpty() && !name.contains("/") && !name.equals(".")
-                    && !name.equals(".."))
-                    names.add(name);
+                if (name == null || name.isEmpty() || name.contains("/") || name.equals(".")
+                    || name.equals("..") || name.indexOf(0) >= 0)
+                    continue;
+                SafProvider.Attr attr = attributes(c);
+                if (entries.putIfAbsent(name, attr) == null && attr.dir)
+                    directories.put(prefix + name, new DocumentInfo(document(c.getString(0)), attr));
             }
         }
-        return names;
+        return entries;
     }
 
     private Cursor query(Uri uri) throws IOException {
-        Cursor cursor = resolver.query(uri, FIELDS, null, null, null);
+        return query(uri, FIELDS);
+    }
+
+    private Cursor query(Uri uri, String[] fields) throws IOException {
+        Cursor cursor = resolver.query(uri, fields, null, null, null);
         if (cursor == null)
             throw new IOException();
         return cursor;
@@ -71,10 +139,14 @@ final class Tree implements Closeable {
     }
 
     // Resolve display names one level at a time. Never accept document IDs from clients.
-    private Uri child(Uri parent, String name) throws IOException {
+    private static void validate(String name) throws IOException {
         if (name.isEmpty() || name.equals(".") || name.equals("..") || name.indexOf(0) >= 0)
-            throw new SecurityException();
-        try (Cursor c = query(children(parent))) {
+            throw new AccessDeniedException(name);
+    }
+
+    private Uri child(Uri parent, String name) throws IOException {
+        validate(name);
+        try (Cursor c = query(children(parent), LOOKUP)) {
             while (c.moveToNext())
                 if (name.equals(c.getString(1)))
                     return document(c.getString(0));
@@ -123,6 +195,7 @@ final class Tree implements Closeable {
     }
 
     synchronized void remove(String path) throws IOException {
+        directories.evictAll();
         // Yazi probes nonexistent destinations with REMOVE before creating.
         if (path.equals("/"))
             throw new AccessDeniedException(path);
@@ -151,6 +224,7 @@ final class Tree implements Closeable {
     }
 
     synchronized void rename(String from, String to, boolean replace) throws IOException {
+        directories.evictAll();
         requireManage();
         if (from.equals("/") || to.equals("/"))
             throw new AccessDeniedException(from);
@@ -190,6 +264,7 @@ final class Tree implements Closeable {
     }
 
     synchronized void mkdir(String path) throws IOException {
+        directories.evictAll();
         if (path.equals("/"))
             throw new FileAlreadyExistsException(path);
         Uri dir = parent(path);
@@ -206,12 +281,13 @@ final class Tree implements Closeable {
         if (target == null) {
             if (!create)
                 throw new NoSuchFileException(path);
+            directories.evictAll();
             Uri fresh =
                 DocumentsContract.createDocument(resolver, dir, "application/octet-stream", name(path));
             if (fresh == null)
                 throw new IOException("Cannot create file");
             if (!manage && exclusive) {
-                long now = android.os.SystemClock.elapsedRealtime();
+                long now = SystemClock.elapsedRealtime();
                 reserved.values().removeIf(until -> until <= now);
                 reserved.put(DocumentsContract.getDocumentId(fresh), now + 60000);
             }
@@ -224,7 +300,7 @@ final class Tree implements Closeable {
         String key = DocumentsContract.getDocumentId(target);
         if (!manage && (!uploads.containsValue(key) || truncate)) {
             Long until = reserved.remove(key);
-            if (until == null || until <= android.os.SystemClock.elapsedRealtime())
+            if (until == null || until <= SystemClock.elapsedRealtime())
                 throw new AccessDeniedException(path);
         }
         return target;
@@ -305,6 +381,7 @@ final class Tree implements Closeable {
     }
 
     public synchronized void close() {
+        directories.evictAll();
         closed = true;
         for (FileChannel channel : handles) try {
                 channel.close();

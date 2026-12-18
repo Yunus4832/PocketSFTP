@@ -2,6 +2,10 @@
 
 在 Android 上选择一个文件夹，启动 SFTP 服务器，让同一局域网内的电脑或其他设备直接上传和下载文件。客户端可以使用临时密码，也可以通过 SSH 公钥配对。
 
+## 安装
+
+按[构建指南](docs/development.md)准备 Android SDK 和 JDK，在项目根目录运行 `./build.sh`。生成的 `build/PocketSFTP.apk` 使用本地调试签名。后续覆盖升级请保留原签名密钥。
+
 ## 快速开始
 
 1. 将 Android 设备接入 Wi-Fi，确保客户端可以访问它。
@@ -31,5 +35,5 @@ sftp -P 8022 phone@192.168.1.20
 最低系统版本为 Android 10。纯 Java 实现，使用同一个 APK，无需按 CPU 架构选择版本。当前需要 Wi-Fi 局域网 IPv4 地址。传输中断后请重新传输并检查文件完整性。
 
 - [客户端连接与公钥配对](docs/clients.md)
-- [从源码构建 APK、项目结构与存储限制](docs/development.md)
+- [构建、项目结构、目录缓存与存储限制](docs/development.md)
 - [传输测试与完整性校验](tests/README.md)
