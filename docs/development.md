@@ -39,3 +39,14 @@ APK 使用本地调试签名。保留 `build/debug.jks` 才能继续覆盖安装
 - 不支持断点续传。文件可能已预分配到完整长度，传输中断后应重新传输并校验内容。
 
 参见[传输回归测试](../tests/README.md)。
+
+## Java 格式
+
+使用 clang-format 的 Google 预设，缩进 2 个空格，目标行宽 100 列，长字符串不自动拆分。方法或函数之间空一行，长方法内用空行分隔不同步骤，连续操作同一对象的语句放在一起。
+
+在仓库根目录运行以下命令。构建无需安装 clang-format。
+
+```sh
+clang-format -i android/*.java tests/*.java
+clang-format --dry-run --Werror android/*.java tests/*.java
+```

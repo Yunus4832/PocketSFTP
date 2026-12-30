@@ -1,3 +1,5 @@
 BasedOnStyle: Google
-IndentWidth: 4
-ColumnLimit: 104
+IndentWidth: 2
+ColumnLimit: 100
+BreakStringLiterals: false
+SeparateDefinitionBlocks: Always
