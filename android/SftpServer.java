@@ -19,7 +19,6 @@ import org.apache.sshd.common.util.security.SecurityUtils;
 import org.apache.sshd.common.util.security.bouncycastle.BouncyCastleSecurityProviderRegistrar;
 import org.apache.sshd.core.CoreModuleProperties;
 import org.apache.sshd.server.SshServer;
-import org.apache.sshd.server.auth.password.UserAuthPasswordFactory;
 import org.apache.sshd.server.channel.ChannelSession;
 import org.apache.sshd.server.forward.RejectAllForwardingFilter;
 import org.apache.sshd.sftp.SftpModuleProperties;
@@ -88,11 +87,7 @@ final class SftpServer implements Closeable {
         SftpModuleProperties.MAX_OPEN_HANDLES_PER_SESSION.set(s, 64);
         s.setPort(8022);
         s.setKeyPairProvider(session -> Collections.singletonList(key));
-        s.setUserAuthFactories(
-            Arrays.asList(new VerifiedKeys(pairing), UserAuthPasswordFactory.INSTANCE));
-        s.setPublickeyAuthenticator(
-            (user, pub,
-                session) -> "phone".equals(user) && "ssh-ed25519".equals(KeyUtils.getKeyType(pub)));
+        VerifiedKeys.configure(s, pairing);
         s.setPasswordAuthenticator((user, pass, session) -> "phone".equals(user) && pin.verify(pass));
 
         s.setFileSystemFactory(new SafProvider(tree));
