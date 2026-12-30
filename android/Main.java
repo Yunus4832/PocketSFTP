@@ -2,10 +2,11 @@ package dev.yunus.pocket;
 
 import android.app.Activity;
 import android.content.*;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.StateListDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.provider.DocumentsContract;
@@ -56,14 +57,33 @@ public class Main extends Activity {
     return t;
   }
 
-  private Button button(
-      LinearLayout parent, String s, int color, int bg, View.OnClickListener action) {
+  private Button secondaryButton(LinearLayout parent, String s, View.OnClickListener listener) {
+    return button(parent, s, green, secondary, true, listener);
+  }
+
+  private Button primaryButton(
+      LinearLayout parent, String s, int bg, View.OnClickListener listener) {
+    return button(parent, s, Color.WHITE, bg, false, listener);
+  }
+
+  private Button button(LinearLayout parent, String s, int color, int bg, boolean outlined,
+      View.OnClickListener action) {
     Button b = add(parent, new Button(this), 16);
     b.setAllCaps(false);
     b.setText(s);
     b.setTextSize(17);
     b.setTextColor(color);
-    b.setBackground(fill(bg, 28));
+    // Keep the custom pill flat even when the platform animates pressed buttons.
+    b.setStateListAnimator(null);
+    b.setElevation(0);
+    b.setTranslationZ(0);
+    ColorStateList ripple = ColorStateList.valueOf((color & 0x00ffffff) | 0x30000000);
+    GradientDrawable shape = fill(bg, 28);
+    if (outlined && !isDark()) {
+      shape.setColor(0xffdcefe7);
+      shape.setStroke(dp(1), 0xff568777);
+    }
+    b.setBackground(new RippleDrawable(ripple, shape, fill(Color.WHITE, 28)));
     b.setMinHeight(dp(54));
     b.setOnClickListener(action);
     return b;
@@ -93,30 +113,32 @@ public class Main extends Activity {
     edit.setPadding(dp(14), dp(8), dp(14), dp(8));
     edit.setMinHeight(dp(56));
     edit.setSwitchPadding(dp(8));
-    edit.setSwitchMinWidth(dp(50));
     edit.setShowText(false);
     edit.setSplitTrack(false);
 
-    // The app draws dark cards even under the platform light theme.
-    // Give both positions explicit contrast instead of inheriting its tint.
+    // Switch shrinks the track to match the thumb's optical insets. Use a matching
+    // stroke instead, so both ends share the same radius and center in either state.
     boolean dark = isDark();
-    GradientDrawable track = fill(dark ? 0xff9eb2aa : 0xff667c75, 14);
-    track.setSize(dp(50), dp(28));
-    track.setPadding(dp(3), 0, dp(3), 0);
-    GradientDrawable enabled = fill(green, 14);
-    enabled.setSize(dp(50), dp(28));
-    enabled.setPadding(dp(3), 0, dp(3), 0);
+    int diameter = dp(26);
+    ColorStateList trackColors =
+        new ColorStateList(new int[][] {new int[] {android.R.attr.state_checked}, new int[0]},
+            new int[] {green, dark ? 0xff9eb2aa : 0xff667c75});
+    GradientDrawable track = new GradientDrawable();
+    track.setColor(trackColors);
+    track.setSize(2 * diameter, diameter);
+    track.setCornerRadius(diameter / 2f);
 
-    StateListDrawable states = new StateListDrawable();
-    states.addState(new int[] {android.R.attr.state_checked}, enabled);
-    states.addState(new int[0], track);
-    GradientDrawable thumb = fill(dark ? 0xff102923 : Color.WHITE, 11);
-    thumb.setSize(dp(22), dp(22));
+    GradientDrawable thumb = new GradientDrawable();
+    thumb.setShape(GradientDrawable.OVAL);
+    thumb.setSize(diameter, diameter);
+    thumb.setColor(dark ? 0xff102923 : Color.WHITE);
+    thumb.setStroke(dp(1), trackColors);
 
+    edit.setSwitchMinWidth(2 * diameter);
     edit.setTrackTintList(null);
     edit.setThumbTintList(null);
-    edit.setTrackDrawable(states);
-    edit.setThumbDrawable(new android.graphics.drawable.InsetDrawable(thumb, 0, dp(3), 0, dp(3)));
+    edit.setTrackDrawable(track);
+    edit.setThumbDrawable(thumb);
     edit.setChecked(manage);
 
     TextView hint = label(parent, permissionHint(manage), 14, muted, 8);
@@ -253,7 +275,7 @@ public class Main extends Activity {
       String url = "sftp://phone@" + Share.state.address + ":8022";
       label(box, url, 18, ink, 16).setTextIsSelectable(true);
       label(box, "已配对的电脑可直接连接。首次使用密钥连接时，请在手机上确认。", 15, muted, 10);
-      button(box, "查看临时密码", green, secondary, v -> {
+      secondaryButton(box, "查看临时密码", v -> {
         String code = Share.state.password;
         if (code.isEmpty())
           return;
@@ -292,22 +314,21 @@ public class Main extends Activity {
         permissionSwitch(dir);
       }
       if (!busy)
-        button(dir, "更换文件夹", green, secondary, v -> pick());
+        secondaryButton(dir, "更换文件夹", v -> pick());
     }
 
     if (!busy && !Share.error.isEmpty())
       label(body, Share.error, 16, 0xffa83024, 14);
     if (!busy)
-      button(body, tree == null ? "选择文件夹" : "开启共享", Color.WHITE, action, v -> {
+      primaryButton(body, tree == null ? "选择文件夹" : "开启共享", action, v -> {
         if (tree == null)
           pick();
         else
           start();
       });
     else
-      button(body, "停止共享", Color.WHITE, 0xffab392e,
-          v -> stopService(new Intent(this, Share.class)));
-    button(body, "已配对设备", green, secondary, v -> devices.manage());
+      primaryButton(body, "停止共享", 0xffab392e, v -> stopService(new Intent(this, Share.class)));
+    secondaryButton(body, "已配对设备", v -> devices.manage());
 
     if (ready) {
       label(body, "电脑终端连接命令", 14, muted, 20);
