@@ -9,11 +9,11 @@ import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.util.LruCache;
 import java.io.*;
-import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.locks.*;
 
 final class Tree implements Closeable {
   private static final long DIRECTORY_TTL_MS = 2_000;
@@ -21,13 +21,33 @@ final class Tree implements Closeable {
 
   private final ContentResolver resolver;
   private final Uri tree;
-  private final Set<FileChannel> handles = new HashSet<>();
+  private final Set<DocumentChannel> handles = new HashSet<>();
+
+  // Readers share the namespace. Mutations exclude readers until rollback completes.
+  private final ReadWriteLock namespace = new ReentrantReadWriteLock(true);
   private boolean closed;
+
+  private interface Operation<T> {
+    T run() throws IOException;
+  }
+
+  private <T> T access(boolean mutation, Operation<T> operation) throws IOException {
+    Lock lock = mutation ? namespace.writeLock() : namespace.readLock();
+    lock.lock();
+    try {
+      if (closed)
+        throw new ClosedFileSystemException();
+      return operation.run();
+    } finally {
+      lock.unlock();
+    }
+  }
+
   // Yazi reserves a name with EXCL, closes it, then opens it again for transfer.
   private final Map<String, Long> reserved = new HashMap<>();
   private final boolean manage;
   // Track active uploads so parallel SFTP chunks can reopen a new file.
-  private final Map<FileChannel, String> uploads = new HashMap<>();
+  private final Map<DocumentChannel, String> uploads = Collections.synchronizedMap(new HashMap<>());
 
   // Short-lived directory references are only for STAT and READDIR.
   // OPEN and all mutations still walk the granted tree independently.
@@ -109,11 +129,15 @@ final class Tree implements Closeable {
     }
   }
 
-  synchronized SafProvider.Attr stat(String path) throws IOException {
-    return lookup(path).attr;
+  SafProvider.Attr stat(String path) throws IOException {
+    return access(false, () -> lookup(path).attr);
   }
 
-  synchronized Map<String, SafProvider.Attr> list(String path) throws IOException {
+  Map<String, SafProvider.Attr> list(String path) throws IOException {
+    return access(false, () -> listEntries(path));
+  }
+
+  private Map<String, SafProvider.Attr> listEntries(String path) throws IOException {
     Map<String, SafProvider.Attr> entries = new LinkedHashMap<>();
     String prefix = path.equals("/") ? "/" : path + "/";
     try (Cursor c = query(children(lookup(path).uri))) {
@@ -202,7 +226,14 @@ final class Tree implements Closeable {
     }
   }
 
-  synchronized void remove(String path) throws IOException {
+  void remove(String path) throws IOException {
+    access(true, () -> {
+      removeLocked(path);
+      return null;
+    });
+  }
+
+  private void removeLocked(String path) throws IOException {
     directories.evictAll();
     // Yazi probes nonexistent destinations with REMOVE before creating.
     if (path.equals("/"))
@@ -220,18 +251,37 @@ final class Tree implements Closeable {
       throw new IOException();
   }
 
-  private Uri renameExact(Uri uri, String label) throws IOException {
-    Uri renamed = DocumentsContract.renameDocument(resolver, uri, label);
-    if (renamed == null)
-      throw new IOException();
-    try (Cursor c = query(renamed)) {
-      if (!c.moveToFirst() || !label.equals(c.getString(1)))
-        throw new IOException();
+  private final ExactNames<Uri> names = new ExactNames<Uri>() {
+    @Override
+    String displayName(Uri uri) throws IOException {
+      try (Cursor c = query(uri, LOOKUP)) {
+        if (!c.moveToFirst() || c.isNull(1))
+          throw new IOException("Missing document name");
+        return c.getString(1);
+      }
     }
-    return renamed;
+
+    @Override
+    Uri rename(Uri uri, String label) throws IOException {
+      return DocumentsContract.renameDocument(resolver, uri, label);
+    }
+  };
+
+  private Uri createExact(Uri parent, String mime, String label) throws IOException {
+    ExactNames.validateNew(label);
+    Uri fresh = DocumentsContract.createDocument(resolver, parent, mime, label);
+    // Never recursively delete an unverified document returned by a provider.
+    return names.verify(fresh, label);
   }
 
-  synchronized void rename(String from, String to, boolean replace) throws IOException {
+  void rename(String from, String to, boolean replace) throws IOException {
+    access(true, () -> {
+      renameLocked(from, to, replace);
+      return null;
+    });
+  }
+
+  private void renameLocked(String from, String to, boolean replace) throws IOException {
     directories.evictAll();
     requireManage();
     if (from.equals("/") || to.equals("/"))
@@ -243,29 +293,45 @@ final class Tree implements Closeable {
 
     Uri oldParent = parent(from), newParent = parent(to);
     String label = name(to);
+    ExactNames.validateNew(label);
     Uri existing = child(newParent, label);
     if (!oldParent.equals(newParent)) {
       if (existing != null || !name(from).equals(label) || to.startsWith(from + "/"))
         throw new IOException();
-      if (DocumentsContract.moveDocument(resolver, src, oldParent, newParent) == null)
-        throw new IOException();
+      Uri moved = DocumentsContract.moveDocument(resolver, src, oldParent, newParent);
+      if (moved == null)
+        throw new IOException("Move failed");
+      try {
+        names.verify(moved, label);
+      } catch (IOException | RuntimeException error) {
+        try {
+          Uri restored = DocumentsContract.moveDocument(resolver, moved, newParent, oldParent);
+          if (restored == null)
+            throw new IOException("Move rollback failed");
+          if (!label.equals(names.displayName(restored)))
+            names.renameExact(restored, label);
+        } catch (IOException | RuntimeException restore) {
+          error.addSuppressed(restore);
+        }
+        throw error;
+      }
       return;
     }
 
     if (existing == null) {
-      renameExact(src, label);
+      names.renameExact(src, label);
       return;
     }
     if (!replace || directory(src) || directory(existing))
       throw new IOException();
 
     // SAF has no atomic replace. Keep the original until the new name is confirmed.
-    Uri backup = renameExact(existing, ".pocket-" + UUID.randomUUID() + ".bak");
+    Uri backup = names.renameExact(existing, ".pocket-" + UUID.randomUUID() + ".bak");
     try {
-      renameExact(src, label);
+      names.renameExact(src, label);
     } catch (IOException | RuntimeException e) {
       try {
-        renameExact(backup, label);
+        names.renameExact(backup, label);
       } catch (Exception restore) {
         e.addSuppressed(restore);
       }
@@ -276,15 +342,21 @@ final class Tree implements Closeable {
       throw new IOException();
   }
 
-  synchronized void mkdir(String path) throws IOException {
+  void mkdir(String path) throws IOException {
+    access(true, () -> {
+      mkdirLocked(path);
+      return null;
+    });
+  }
+
+  private void mkdirLocked(String path) throws IOException {
     directories.evictAll();
     if (path.equals("/"))
       throw new FileAlreadyExistsException(path);
     Uri dir = parent(path);
     if (child(dir, name(path)) != null)
       throw new FileAlreadyExistsException(path);
-    if (DocumentsContract.createDocument(resolver, dir, Document.MIME_TYPE_DIR, name(path)) == null)
-      throw new IOException("Cannot create directory");
+    createExact(dir, Document.MIME_TYPE_DIR, name(path));
   }
 
   private Uri writeTarget(String path, boolean create, boolean exclusive, boolean truncate)
@@ -295,10 +367,7 @@ final class Tree implements Closeable {
       if (!create)
         throw new NoSuchFileException(path);
       directories.evictAll();
-      Uri fresh =
-          DocumentsContract.createDocument(resolver, dir, "application/octet-stream", name(path));
-      if (fresh == null)
-        throw new IOException("Cannot create file");
+      Uri fresh = createExact(dir, "application/octet-stream", name(path));
 
       if (!manage && exclusive) {
         long now = SystemClock.elapsedRealtime();
@@ -322,12 +391,16 @@ final class Tree implements Closeable {
     return target;
   }
 
-  synchronized SeekableByteChannel open(String path, Set<? extends OpenOption> options)
+  SeekableByteChannel open(String path, Set<? extends OpenOption> options) throws IOException {
+    return access(options.contains(StandardOpenOption.WRITE), () -> openLocked(path, options));
+  }
+
+  private SeekableByteChannel openLocked(String path, Set<? extends OpenOption> options)
       throws IOException {
-    if (closed)
-      throw new ClosedFileSystemException();
-    if (handles.size() >= 64)
-      throw new IOException("Too many open files");
+    synchronized (handles) {
+      if (handles.size() >= 64)
+        throw new IOException("Too many open files");
+    }
     if (path.equals("/"))
       throw new AccessDeniedException(path);
     if (options.contains(StandardOpenOption.APPEND)
@@ -351,81 +424,71 @@ final class Tree implements Closeable {
       throw new AccessDeniedException(path);
     }
 
-    FileChannel fc = write ? new ParcelFileDescriptor.AutoCloseOutputStream(fd).getChannel()
-                           : new ParcelFileDescriptor.AutoCloseInputStream(fd).getChannel();
-    handles.add(fc);
-    if (write)
-      uploads.put(fc, id);
+    FileChannel primary = write ? new ParcelFileDescriptor.AutoCloseOutputStream(fd).getChannel()
+                                : new ParcelFileDescriptor.AutoCloseInputStream(fd).getChannel();
 
-    return new SeekableByteChannel() {
-      @Override
-      public int read(ByteBuffer buf) throws IOException {
-        return fc.read(buf);
+    FileChannel reader = primary;
+    if (write && options.contains(StandardOpenOption.READ)) {
+      // A FileOutputStream cannot read, even if its underlying descriptor is read/write.
+      try {
+        ParcelFileDescriptor duplicate = ParcelFileDescriptor.dup(fd.getFileDescriptor());
+        reader = new ParcelFileDescriptor.AutoCloseInputStream(duplicate).getChannel();
+      } catch (IOException | RuntimeException e) {
+        primary.close();
+        throw e;
       }
+    }
 
-      @Override
-      public int write(ByteBuffer buf) throws IOException {
-        return fc.write(buf);
-      }
-
-      @Override
-      public long size() throws IOException {
-        return fc.size();
-      }
-
-      @Override
-      public long position() throws IOException {
-        return fc.position();
-      }
-
-      @Override
-      public SeekableByteChannel position(long pos) throws IOException {
-        fc.position(pos);
-        return this;
-      }
-
-      @Override
-      public SeekableByteChannel truncate(long length) throws IOException {
-        if (!write)
-          throw new java.nio.channels.NonWritableChannelException();
-        if (length < 0)
-          throw new IllegalArgumentException();
-
-        // SFTP SETSTAT can extend a file, unlike FileChannel.truncate.
-        try {
-          android.system.Os.ftruncate(fd.getFileDescriptor(), length);
-        } catch (android.system.ErrnoException ex) {
-          throw new IOException(ex);
-        }
-        return this;
-      }
-
-      @Override
-      public boolean isOpen() {
-        return fc.isOpen();
-      }
-
-      @Override
-      public void close() throws IOException {
-        synchronized (Tree.this) {
-          handles.remove(fc);
-          uploads.remove(fc);
-          fc.close();
-        }
+    // SFTP SETSTAT can extend a file, unlike FileChannel.truncate.
+    DocumentChannel.Resize resize = length -> {
+      try {
+        android.system.Os.ftruncate(fd.getFileDescriptor(), length);
+      } catch (android.system.ErrnoException ex) {
+        throw new IOException(ex);
       }
     };
+    DocumentChannel channel =
+        new DocumentChannel(primary, reader, write ? resize : null, this::unregister);
+
+    synchronized (handles) {
+      if (handles.size() < 64) {
+        handles.add(channel);
+        if (write)
+          uploads.put(channel, id);
+        return channel;
+      }
+    }
+    channel.close();
+    throw new IOException("Too many open files");
+  }
+
+  private void unregister(DocumentChannel channel) {
+    synchronized (handles) {
+      handles.remove(channel);
+      uploads.remove(channel);
+    }
   }
 
   @Override
-  public synchronized void close() {
-    directories.evictAll();
-    closed = true;
-    for (FileChannel channel : handles) try {
-        channel.close();
-      } catch (IOException ignored) {
+  public void close() {
+    Lock lock = namespace.writeLock();
+    lock.lock();
+    try {
+      directories.evictAll();
+      closed = true;
+      reserved.clear();
+      SeekableByteChannel[] open;
+      synchronized (handles) {
+        open = handles.toArray(new SeekableByteChannel[0]);
       }
-    handles.clear();
-    uploads.clear();
-    reserved.clear();
+      for (SeekableByteChannel channel : open) {
+        try {
+          channel.close();
+        } catch (IOException ignored) {
+        }
+      }
+    } finally {
+      lock.unlock();
+    }
   }
 }

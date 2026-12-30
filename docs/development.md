@@ -18,7 +18,7 @@ APK 使用本地调试签名。保留 `build/debug.jks` 才能继续覆盖安装
 - [Main](../android/Main.java) 管理目录选择、权限和共享界面。[Share](../android/Share.java) 维护前台服务，只监听 Wi-Fi 的私有 IPv4 地址，地址变化后停止共享。
 - [SftpServer](../android/SftpServer.java) 用 Apache MINA SSHD 提供 SFTP，禁用转发。主机身份沿用旧版的 Ed25519 种子，Bouncy Castle 以独立实例处理 Ed25519。
 - [VerifiedKeys](../android/VerifiedKeys.java) 仅在签名验证通过后发出请求。[Pairing](../android/Pairing.java) 处理确认、超时和按目录保存的授权。
-- [SafProvider](../android/SafProvider.java) 将 Java NIO 路径映射到 [Tree](../android/Tree.java) 的文档树。元数据操作在树内同步，文件内容通过 FileChannel 直接传输。
+- [SafProvider](../android/SafProvider.java) 将 Java NIO 路径映射到 [Tree](../android/Tree.java) 的文档树。目录查询和只读打开可并行执行，修改目录和打开写入文件时使用独占锁。混合读写通过复制的文件描述符共享偏移量。
 - 为兼容 Yazi 26.9.1，服务仅声明 `posix-rename@openssh.com` 扩展。MINA 的默认扩展集合在测试中会导致 Yazi 停在初始化阶段。
 
 ## 目录读取
@@ -33,12 +33,14 @@ APK 使用本地调试签名。保留 `build/debug.jks` 才能继续覆盖安装
 
 应用通过 Android 存储访问框架（SAF）访问用户选择的目录。文件读写依赖可随机访问的文件描述符，尚未验证云盘等非本地文档提供方。
 
+- 新建和改名会预检本地存储不支持的字符和 255 字节上限，再核对提供方返回的实际名称。如果改名或移动的结果不符，会尝试回滚。提供方拒绝回滚时需要手动核对目录。
+- 新建后若无法验证名称，操作会报错。为防止误删提供方返回的其他文档，不自动删除未经确认的对象，可能留下空文件或目录。
 - 同目录替换会先备份原文件，再将新文件改名。替换不具备原子性，意外中断后可检查目录里的隐藏文件 `.pocket-*.bak`。
 - 跨目录移动要求目标不存在且文件名不变，还取决于文档提供方的支持。
 - 支持设置文件长度和分块写入，不支持修改 Unix 权限、所有者和时间戳。部分客户端递归上传时可能出现 `setstat` 警告。
 - 不支持断点续传。文件可能已预分配到完整长度，传输中断后应重新传输并校验内容。
 
-参见[传输回归测试](../tests/README.md)。
+主机运行 `./tests/run.sh` 可检查临时密码、文件名校验、改名回滚和读写通道，无需 Android SDK。真机验证参见[传输回归测试](../tests/README.md)。
 
 ## Java 格式
 
