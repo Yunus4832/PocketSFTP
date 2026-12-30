@@ -242,7 +242,7 @@ public class Main extends Activity {
   private void render() {
     devices.refresh();
     body.removeAllViews();
-    boolean busy = Share.active || starting, ready = !Share.password.isEmpty();
+    boolean busy = Share.state.active || starting, ready = !Share.state.password.isEmpty();
 
     label(body, "口袋 SFTP", 28, ink, 0);
     label(body, "在同一 Wi-Fi 下与电脑传输文件", 15, muted, 6);
@@ -250,11 +250,11 @@ public class Main extends Activity {
     label(box, ready ? "●  共享中" : busy ? "正在启动…" : "○  未共享", 16, green, 0);
 
     if (ready) {
-      String url = "sftp://phone@" + Share.address + ":8022";
+      String url = "sftp://phone@" + Share.state.address + ":8022";
       label(box, url, 18, ink, 16).setTextIsSelectable(true);
       label(box, "已配对的电脑可直接连接。首次使用密钥连接时，请在手机上确认。", 15, muted, 10);
       button(box, "查看临时密码", green, secondary, v -> {
-        String code = Share.password;
+        String code = Share.state.password;
         if (code.isEmpty())
           return;
 
@@ -285,8 +285,8 @@ public class Main extends Activity {
       label(dir, DocumentsContract.getTreeDocumentId(tree).replace("primary:", ""), 17, ink, 6);
       if (busy) {
         label(dir,
-            (Share.active ? Share.manage : manage) ? "可修改、重命名和永久删除"
-                                                   : "仅下载和新增文件",
+            (Share.state.active ? Share.state.manage : manage) ? "可修改、重命名和永久删除"
+                                                               : "仅下载和新增文件",
             14, muted, 10);
       } else {
         permissionSwitch(dir);
@@ -311,9 +311,10 @@ public class Main extends Activity {
 
     if (ready) {
       label(body, "电脑终端连接命令", 14, muted, 20);
-      label(body, "sftp -P 8022 phone@" + Share.address, 15, ink, 5).setTextIsSelectable(true);
+      label(body, "sftp -P 8022 phone@" + Share.state.address, 15, ink, 5)
+          .setTextIsSelectable(true);
       label(body, "主机指纹  ·  ED25519", 14, muted, 14);
-      label(body, Share.fingerprint, 13, muted, 4).setTextIsSelectable(true);
+      label(body, Share.state.fingerprint, 13, muted, 4).setTextIsSelectable(true);
     }
   }
 }
